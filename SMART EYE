@@ -1,0 +1,829 @@
+import cv2
+import numpy as np
+import tkinter as tk
+from tkinter import messagebox, filedialog
+import threading
+import time
+import mss
+import os
+import ctypes
+import math
+import queue
+import platform
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from PIL import Image, ImageTk, ImageOps
+
+# استيراد مكتبات الذكاء الاصطناعي العميقة
+from ultralytics import YOLO
+import torch
+import torch.nn as nn
+import torchvision.models as models
+import torchvision.transforms as T
+
+# محاولة استيراد مكتبة التعرف على الوجوه
+try:
+    import face_recognition
+    FACE_REC_AVAILABLE = True
+except ImportError:
+    FACE_REC_AVAILABLE = False
+    print("⚠️ مكتبة face_recognition غير مثبتة. سيتم تعطيل ميزة ربط الهوية بالوجه.")
+
+# =====================================================================
+# 1. نظام الأحداث المركزي (Event-Based System)
+# =====================================================================
+class EventBus:
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._handlers = defaultdict(list)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def subscribe(self, event_type, handler):
+        self._handlers[event_type].append(handler)
+
+    def publish(self, event_type, data=None):
+        self._queue.put((event_type, data))
+
+    def _pump(self):
+        while True:
+            event_type, data = self._queue.get()
+            for handler in self._handlers[event_type]:
+                try:
+                    handler(data)
+                except Exception as e:
+                    print(f"[EventBus] Error: {e}")
+
+# =====================================================================
+# 2. نظام التعرف العميق (Real ReID)
+# =====================================================================
+class DeepOSNetReID:
+    def __init__(self):
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+        self.model.fc = torch.nn.Identity()
+        self.model = self.model.to(self.device).eval()
+        
+        if self.device.type == 'cuda':
+            self.model = self.model.half()
+
+        self.transform = T.Compose([
+            T.ToPILImage(), T.Resize((256, 128)), T.ToTensor(),
+            T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ])
+
+    def extract_features(self, crop):
+        if crop.size == 0: return None
+        try:
+            input_tensor = self.transform(crop).unsqueeze(0).to(self.device)
+            if self.device.type == 'cuda':
+                input_tensor = input_tensor.half()
+                
+            with torch.no_grad():
+                features = self.model(input_tensor)
+            feat_np = features.cpu().numpy().flatten()
+            return feat_np / (np.linalg.norm(feat_np) + 1e-10)
+        except: return None
+
+class GlobalReIDManager:
+    def __init__(self):
+        self.extractor = DeepOSNetReID()
+        self.identities = {} 
+        self.next_gid = 1
+        self.local_to_global = {} 
+        self.reid_threshold = 0.85 
+
+    def match_feature(self, local_id, feat, camera_id="MAIN_CAM"):
+        cam_local_key = (camera_id, local_id)
+        if cam_local_key in self.local_to_global:
+            gid = self.local_to_global[cam_local_key]
+            self.identities[gid]['cameras'].add(camera_id)
+            return gid
+
+        if feat is None: return f"{camera_id}-L{local_id}"
+
+        best_match, best_score = None, 0.0
+        for gid, data in self.identities.items():
+            score = np.dot(feat, data['feat'])
+            if score > best_score: best_score, best_match = score, gid
+
+        if best_score > self.reid_threshold and best_match is not None:
+            self.identities[best_match]['feat'] = 0.9 * self.identities[best_match]['feat'] + 0.1 * feat
+            self.identities[best_match]['cameras'].add(camera_id)
+            self.local_to_global[cam_local_key] = best_match
+            return best_match
+        else:
+            new_gid = f"G-{self.next_gid}"
+            self.next_gid += 1
+            self.identities[new_gid] = {'feat': feat, 'cameras': {camera_id}}
+            self.local_to_global[cam_local_key] = new_gid
+            return new_gid
+
+# =====================================================================
+# 3. محرك السلوك ورصد السرقة (Optimized Logic)
+# =====================================================================
+class LightweightBehaviorModel:
+    def __init__(self):
+        self.base_anomaly_threshold = 15.0
+
+    def calculate_anomaly(self, history):
+        if len(history) < 5: return 0 
+        speeds = []
+        for i in range(1, len(history)):
+            dx, dy = history[i][0] - history[i-1][0], history[i][1] - history[i-1][1]
+            dt = max(history[i][2] - history[i-1][2], 0.01)
+            speeds.append(math.hypot(dx, dy) / dt)
+            
+        speeds = np.array(speeds, dtype=np.float32)
+        recent_speed = np.mean(speeds[-3:]) if len(speeds) >= 3 else speeds[-1]
+        std_speed = np.std(speeds) + 1e-5
+        z_score = abs(recent_speed - np.mean(speeds)) / std_speed
+        acceleration = speeds[-1] - speeds[-2] if len(speeds) >= 2 else 0
+        
+        return min(100, max(0, (z_score * 5) + (max(0, acceleration) * 0.02)))
+
+class RetailTheftEngine:
+    def __init__(self):
+        self.item_history = {} 
+        self.alerted_items = set()
+
+    def process_frame(self, people_dict, items_dict, current_time):
+        theft_alerts = []
+        current_item_ids = set(items_dict.keys())
+
+        # تحديث حالة المنتجات ومحاولة ربطها بأقرب شخص
+        for i_id, item_data in items_dict.items():
+            box = item_data[0]
+            cls = item_data[1]  
+            ix1, iy1, ix2, iy2 = map(int, box)
+            icx, icy = (ix1+ix2)/2, (iy1+iy2)/2
+            assoc_p = None
+            min_dist = float('inf')
+            
+            # ربط المنتج بالشخص الأقرب إليه بدلاً من مجرد التداخل (أكثر دقة)
+            for p_id, p_data in people_dict.items():
+                pbox = p_data[0]
+                px1, py1, px2, py2 = map(int, pbox)
+                pcx, pcy = (px1+px2)/2, (py1+py2)/2
+                dist = math.hypot(icx - pcx, icy - pcy)
+                
+                # توسيع صندوق الشخص قليلاً لالتقاط حركة اليد
+                if (px1 - 30) < icx < (px2 + 30) and (py1 - 30) < icy < (py2 + 30):
+                    if dist < min_dist:
+                        min_dist = dist
+                        assoc_p = p_id
+                    
+            self.item_history[i_id] = {'bbox': (ix1,iy1,ix2,iy2), 'cls': cls, 'assoc_p': assoc_p, 'last_seen': current_time}
+
+        # التحقق من اختفاء المنتجات (السرقة المحتملة)
+        for i_id in list(self.item_history.keys()):
+            if i_id not in current_item_ids and i_id not in self.alerted_items:
+                data = self.item_history[i_id]
+                # زيادة وقت التسامح لـ 2.0 ثانية لمنع الإنذارات الكاذبة عند مرور شخص أمام المنتج
+                if current_time - data['last_seen'] > 2.0:
+                    if data['assoc_p'] is not None and data['assoc_p'] in people_dict:
+                        theft_alerts.append((data['assoc_p'], data['cls']))
+                        self.alerted_items.add(i_id)
+                    del self.item_history[i_id]
+                    
+        return theft_alerts
+
+class ContinuousLearningPipeline:
+    def __init__(self, event_bus, behavior_model):
+        self.event_bus = event_bus
+        self.behavior_model = behavior_model
+        self.false_alarms = 0
+        self.true_threats = 0
+        self.event_bus.subscribe("EVENT_USER_DECISION", self._on_user_feedback)
+
+    def _on_user_feedback(self, data):
+        decision = data['decision'] 
+        if decision == "FALSE_ALARM":
+            self.false_alarms += 1
+            self.behavior_model.base_anomaly_threshold += 1.5 
+        elif decision == "THREAT":
+            self.true_threats += 1
+            self.behavior_model.base_anomaly_threshold = max(5.0, self.behavior_model.base_anomaly_threshold - 0.5)
+        
+        self.event_bus.publish("EVENT_LEARNING_UPDATED", {
+            "fp": self.false_alarms, 
+            "tp": self.true_threats, 
+            "threshold": self.behavior_model.base_anomaly_threshold
+        })
+
+# =====================================================================
+# 3.5 الذكاء السلوكي (Tuned & Stable)
+# =====================================================================
+class FaceSecurityManager:
+    def __init__(self):
+        self.blacklist_encodings = []
+        self.blacklist_names = []
+        self.known_identities = {} 
+        os.makedirs("blacklist", exist_ok=True)
+
+    def process_face(self, crop_bgr, gid):
+        if not FACE_REC_AVAILABLE or crop_bgr.size == 0: return None
+        h, w = crop_bgr.shape[:2]
+        head_crop = crop_bgr[0:int(h*0.4), :] 
+        rgb_frame = cv2.cvtColor(head_crop, cv2.COLOR_BGR2RGB)
+        face_locations = face_recognition.face_locations(rgb_frame, model="hog")
+        if face_locations:
+            encodings = face_recognition.face_encodings(rgb_frame, face_locations)
+            if encodings and len(self.blacklist_encodings) > 0:
+                matches = face_recognition.compare_faces(self.blacklist_encodings, encodings[0], tolerance=0.5)
+                if True in matches:
+                    match_index = matches.index(True)
+                    return f"BLACKLIST: {self.blacklist_names[match_index]}"
+            return "UNKNOWN_FACE"
+        return None
+
+class BehaviorLSTM(nn.Module):
+    def __init__(self):
+        super(BehaviorLSTM, self).__init__()
+        self.lstm = nn.LSTM(input_size=4, hidden_size=8, num_layers=1, batch_first=True)
+        self.fc = nn.Linear(8, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        lstm_out, _ = self.lstm(x)
+        return self.sigmoid(self.fc(lstm_out[:, -1, :]))
+
+class DeepBehaviorEngine:
+    def __init__(self):
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model = BehaviorLSTM().to(self.device)
+        self.model.eval() 
+
+    def predict_intent(self, history):
+        if len(history) < 20: 
+            return 0.0, "جاري التحليل"
+        
+        speeds = []
+        for i in range(1, len(history)):
+            dx = history[i][0] - history[i-1][0]
+            dy = history[i][1] - history[i-1][1]
+            dt = max(history[i][2] - history[i-1][2], 0.01)
+            speeds.append(math.hypot(dx, dy) / dt)
+            
+        recent_speeds = speeds[-15:]
+        avg_speed = np.mean(recent_speeds)
+        
+        start_pos = history[-20]
+        end_pos = history[-1]
+        displacement = math.hypot(end_pos[0] - start_pos[0], end_pos[1] - start_pos[1])
+        path_length = sum([math.hypot(history[i][0]-history[i-1][0], history[i][1]-history[i-1][1]) for i in range(len(history)-20, len(history))])
+        
+        straightness = displacement / (path_length + 1e-5) 
+        time_spent = end_pos[2] - start_pos[2]
+
+        behavior_label = "طبيعي"
+        threat_prob = 0.0
+
+        # خوارزميات تحليل سلوك مستقرة (Heuristics) بدلاً من الاعتماد الكلي على LSTM العشوائي
+        if avg_speed > 250 and straightness > 0.8:
+            behavior_label = "هروب مسرع 🏃"
+            threat_prob = 80.0
+        elif time_spent > 4.0 and displacement < 40 and path_length > 150:
+            behavior_label = "تسكع مريب 🛑"
+            threat_prob = 65.0
+        elif np.std(recent_speeds) > 100 and straightness < 0.3:
+            behavior_label = "ارتباك 🔄"
+            threat_prob = 40.0
+            
+        return threat_prob, behavior_label
+
+class SpatialHeatmap:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.map = np.zeros((h, w), dtype=np.float32)
+
+    def add_point(self, x, y, weight=1.0):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            cv2.circle(self.map, (int(x), int(y)), 20, weight, -1)
+
+    def get_overlay(self):
+        self.map = cv2.GaussianBlur(self.map, (19, 19), 0)
+        self.map *= 0.95 # التلاشي
+        
+        norm_map = np.clip(self.map * 255, 0, 255).astype(np.uint8)
+        colored_map = cv2.applyColorMap(norm_map, cv2.COLORMAP_JET)
+        
+        alpha_channel = (norm_map > 15).astype(np.uint8) * 100 # شفافية هادئة
+        return colored_map, alpha_channel
+
+# =====================================================================
+# 4. الواجهة والنظام الرئيسي
+# =====================================================================
+class UltimateSecurityGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Enterprise VMS - PS Workspace")
+        
+        self.screen_width = root.winfo_screenwidth()
+        self.screen_height = root.winfo_screenheight()
+        
+        self.ps_bg = "#2A2A2A"         
+        self.ps_dark_bg = "#1A1A1A"    
+        self.ps_fg = "#E0E0E0"         
+        self.ps_btn = "#3A3A3A"        
+        self.ps_accent = "#0284c7"     
+        self.ps_danger = "#dc2626"     
+
+        self.root.geometry(f"{self.screen_width}x65+0+0")
+        self.root.overrideredirect(True)
+        self.root.wm_attributes("-topmost", True)
+        self.root.configure(bg=self.ps_dark_bg) 
+        self.hide_window_from_capture(self.root)
+        os.makedirs("threat_records", exist_ok=True)
+
+        self.is_running = False
+        self.video_source = None 
+        self.focused_gid = None
+        self.show_radar = True  
+        self.show_heatmap = False 
+
+        self.event_bus = EventBus()
+        self.behavior_model = LightweightBehaviorModel()
+        self.deep_behavior = DeepBehaviorEngine() 
+        self.face_manager = FaceSecurityManager() 
+        self.theft_engine = RetailTheftEngine() 
+        self.learning_pipeline = ContinuousLearningPipeline(self.event_bus, self.behavior_model)
+        
+        self.thread_pool = ThreadPoolExecutor(max_workers=4)
+
+        self.track_history = defaultdict(lambda: deque(maxlen=60))
+        self.threat_scores = defaultdict(float)
+        self.video_buffer = deque(maxlen=100)
+        self.unique_people = set()
+        
+        self.sidebar_widgets, self.sidebar_labels, self.sidebar_images = {}, {}, {}
+        self.threat_videos, self.last_person_crops, self.threat_clips = {}, {}, {}
+
+        self.event_bus.subscribe("EVENT_HIGH_RISK", self._on_high_risk_detected)
+        self.event_bus.subscribe("EVENT_LEARNING_UPDATED", self._on_learning_updated)
+
+        self._build_ui()
+        self._build_right_sidebar()
+        self._build_transparent_overlay()
+        
+        self.root.bind('<Enter>', self.on_enter)
+        self.root.bind('<Leave>', self.on_leave)
+        self.root.after(3000, self.on_leave)
+
+        self.update_label_safe("تهيئة الشبكات. جاري تحميل YOLOv8s (نسخة Small لأفضل دقة)...", "#facc15")
+        self.root.update()
+
+        self.reid_manager = GlobalReIDManager()
+        self.device_opt = 'cuda' if torch.cuda.is_available() else 'cpu'
+        
+        # تغيير النموذج من Nano إلى Small لتحسين الدقة بشكل ملحوظ
+        self.model = YOLO('yolov8s-seg.pt') 
+        
+        self.TARGET_CLASSES = [0, 24, 26, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 67, 73, 76, 79]
+
+        self.btn_start.config(state=tk.NORMAL)
+        self.update_label_safe("النظام جاهز. جاهز للتحليل العالي الدقة.", "#10b981")
+
+    def hide_window_from_capture(self, window):
+        window.update_idletasks()
+        if platform.system() == 'Windows':
+            try:
+                hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+                ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            except: pass
+                
+    def _build_transparent_overlay(self):
+        self.overlay_win = tk.Toplevel(self.root)
+        self.overlay_win.geometry(f"{self.screen_width}x{self.screen_height}+0+0")
+        self.overlay_win.overrideredirect(True)
+        self.overlay_win.wm_attributes("-topmost", True)
+        self.overlay_win.configure(bg="black")
+        self.overlay_win.wm_attributes("-transparentcolor", "black")
+        
+        if platform.system() == 'Windows':
+            self.overlay_win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.overlay_win.winfo_id())
+            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x00080000 | 0x00000020)
+            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            
+        self.overlay_label = tk.Label(self.overlay_win, bg="black", bd=0)
+        self.overlay_label.pack(fill=tk.BOTH, expand=True)
+        self.overlay_win.withdraw()
+        
+    def _build_ui(self):
+        main_frame = tk.Frame(self.root, bg=self.ps_dark_bg)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        top_row = tk.Frame(main_frame, bg=self.ps_bg, height=25)
+        top_row.pack(fill=tk.X)
+        
+        bottom_row = tk.Frame(main_frame, bg=self.ps_dark_bg, height=40)
+        bottom_row.pack(fill=tk.X, pady=2)
+
+        tools = [
+            ("🖥️ الكاميرا/الشاشة", self.set_screen_mode),
+            ("📁 فيديو محلي", self.load_video_file),
+            ("🗺️ رادار", self.toggle_radar),
+            ("🔥 حرارة", self.toggle_heatmap),
+            ("🧹 مسح الذاكرة", self.clear_all_records),
+        ]
+        for text, cmd in tools:
+            btn = tk.Button(top_row, text=text, font=("Segoe UI", 9), bg=self.ps_bg, fg=self.ps_fg, 
+                            activebackground=self.ps_accent, bd=0, cursor="hand2", command=cmd, padx=8)
+            btn.pack(side=tk.LEFT)
+
+        self.btn_close = tk.Button(top_row, text="✕", command=self.quit_app, bg=self.ps_bg, fg=self.ps_fg, activebackground=self.ps_danger, bd=0, font=("Segoe UI", 10), width=4, cursor="hand2")
+        self.btn_close.pack(side=tk.RIGHT)
+        
+        self.lbl_stats = tk.Label(top_row, text="الأشخاص: 0", font=("Segoe UI", 9), bg=self.ps_bg, fg=self.ps_fg)
+        self.lbl_stats.pack(side=tk.RIGHT, padx=15)
+        
+        self.lbl_threat_type = tk.Label(top_row, text="التهديد: لا يوجد", font=("Segoe UI", 9, "bold"), bg=self.ps_bg, fg=self.ps_danger)
+        self.lbl_threat_type.pack(side=tk.RIGHT, padx=15)
+        
+        self.btn_toggle_sidebar = tk.Button(bottom_row, text="السجل", command=self.toggle_sidebar, bg=self.ps_btn, fg=self.ps_fg, activebackground=self.ps_accent, bd=1, relief=tk.FLAT, font=("Segoe UI", 9, "bold"), cursor="hand2", padx=10)
+        self.btn_toggle_sidebar.pack(side=tk.RIGHT, padx=10, pady=5)
+
+        self.lbl_result = tk.Label(bottom_row, text="بانتظار بدء المراقبة...", font=("Segoe UI", 9), bg=self.ps_dark_bg, fg=self.ps_fg)
+        self.lbl_result.pack(side=tk.LEFT, padx=15)
+
+        self.btn_start = tk.Button(bottom_row, text="▶ بدء المراقبة", command=self.start_monitoring, bg=self.ps_btn, fg=self.ps_fg, activebackground=self.ps_accent, bd=1, relief=tk.FLAT, font=("Segoe UI", 9, "bold"), padx=10, cursor="hand2", state=tk.DISABLED)
+        self.btn_start.pack(side=tk.LEFT, padx=5, pady=5)
+        
+        self.btn_stop = tk.Button(bottom_row, text="■ إيقاف", command=self.stop_monitoring, bg=self.ps_btn, fg=self.ps_fg, activebackground=self.ps_accent, bd=1, relief=tk.FLAT, font=("Segoe UI", 9, "bold"), padx=10, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, padx=5, pady=5)
+
+    def load_video_file(self):
+        filepath = filedialog.askopenfilename(title="اختر فيديو", filetypes=[("Video Files", "*.mp4 *.avi *.mkv *.mov")])
+        if filepath:
+            self.video_source = filepath
+            self.update_label_safe(f"تم تحميل: {os.path.basename(filepath)}", "#10b981")
+
+    def set_screen_mode(self):
+        self.video_source = None
+        self.update_label_safe("تم العودة لوضع الكاميرا/الشاشة الحية.", "#0284c7")
+
+    def toggle_radar(self):
+        self.show_radar = not self.show_radar
+        self.update_label_safe(f"الرادار: {'مفعل' if self.show_radar else 'معطل'}", "#10b981")
+
+    def toggle_heatmap(self):
+        self.show_heatmap = not self.show_heatmap
+        self.update_label_safe(f"الخريطة الحرارية: {'مفعلة' if self.show_heatmap else 'معطلة'}", "#f59e0b")
+
+    def take_snapshot(self):
+        if len(self.video_buffer) > 0:
+            frame = self.video_buffer[-1]
+            cv2.imwrite(f"threat_records/Snap_{int(time.time())}.jpg", frame)
+            self.update_label_safe("تم حفظ الصورة.", "#10b981")
+
+    def _build_right_sidebar(self):
+        self.right_sidebar = tk.Toplevel(self.root)
+        self.right_sidebar.title("سجل المراقبة")
+        sidebar_width = 240
+        sidebar_height = self.screen_height - 65
+        self.right_sidebar.geometry(f"{sidebar_width}x{sidebar_height}+{self.screen_width - sidebar_width}+65")
+        self.right_sidebar.overrideredirect(True)
+        self.right_sidebar.wm_attributes("-topmost", True)
+        self.right_sidebar.configure(bg=self.ps_bg)
+        self.hide_window_from_capture(self.right_sidebar)
+        
+        top_sidebar_frame = tk.Frame(self.right_sidebar, bg=self.ps_dark_bg)
+        top_sidebar_frame.pack(fill=tk.X)
+        lbl_title = tk.Label(top_sidebar_frame, text="السجل", font=("Segoe UI", 10, "bold"), bg=self.ps_dark_bg, fg=self.ps_fg, pady=5)
+        lbl_title.pack(fill=tk.X)
+        
+        self.sidebar_canvas = tk.Canvas(self.right_sidebar, bg=self.ps_bg, highlightthickness=0)
+        self.sidebar_scrollbar = tk.Scrollbar(self.right_sidebar, orient="vertical", command=self.sidebar_canvas.yview)
+        self.scrollable_frame = tk.Frame(self.sidebar_canvas, bg=self.ps_bg)
+        self.scrollable_frame.bind("<Configure>", lambda e: self.sidebar_canvas.configure(scrollregion=self.sidebar_canvas.bbox("all")))
+        self.sidebar_canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        self.sidebar_canvas.configure(yscrollcommand=self.sidebar_scrollbar.set)
+        self.sidebar_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.sidebar_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.right_sidebar.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.right_sidebar.withdraw()
+
+    def toggle_sidebar(self):
+        if self.right_sidebar.winfo_viewable():
+            self.right_sidebar.withdraw()
+            self.btn_toggle_sidebar.config(bg=self.ps_btn, fg=self.ps_fg)
+        else:
+            self.right_sidebar.deiconify()
+            self.btn_toggle_sidebar.config(bg=self.ps_accent, fg="white")
+
+    def _on_mousewheel(self, event):
+        self.sidebar_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+
+    def set_focus(self, gid):
+        if self.focused_gid == gid:
+            self.focused_gid = None  
+            self.update_label_safe("تم إلغاء التركيز.", "#E0E0E0")
+        else:
+            self.focused_gid = gid   
+            self.update_label_safe(f"🎯 تركيز على: {gid}", "#d946ef")
+
+    def show_review_clip(self, gid, reason="مراجعة"):
+        frames_bgr = self.threat_clips.get(gid, list(self.video_buffer)[-50:])
+        if not frames_bgr: return
+            
+        try:
+            popup = tk.Toplevel(self.root)
+            popup.title(f"مراجعة: {gid}")
+            popup.configure(bg=self.ps_dark_bg)
+            popup.wm_attributes("-topmost", True)
+            self.hide_window_from_capture(popup)
+            
+            lbl_title = tk.Label(popup, text=f"{reason} | ({gid})", fg=self.ps_danger, bg=self.ps_dark_bg, font=("Segoe UI", 12, "bold"))
+            lbl_title.pack(pady=10)
+            
+            lbl_img = tk.Label(popup, bg=self.ps_dark_bg)
+            lbl_img.pack(padx=20, pady=10)
+
+            popup.tk_frames = []
+            for f_bgr in frames_bgr:
+                f_rgb = cv2.cvtColor(f_bgr, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(f_rgb)
+                pil_img = pil_img.resize((600, int(600 / (pil_img.width/pil_img.height))), Image.Resampling.LANCZOS)
+                popup.tk_frames.append(ImageTk.PhotoImage(pil_img))
+                
+            popup.frame_idx = 0
+            def play_loop():
+                if not popup.winfo_exists(): return
+                lbl_img.config(image=popup.tk_frames[popup.frame_idx])
+                popup.frame_idx = (popup.frame_idx + 1) % len(popup.tk_frames)
+                popup.after(80, play_loop) 
+            play_loop()
+            
+            btn_frame = tk.Frame(popup, bg=self.ps_dark_bg)
+            btn_frame.pack(pady=10)
+            tk.Button(btn_frame, text="✅ تجاهل", command=popup.destroy, bg="#10b981", fg="white", bd=0, padx=20).pack(side=tk.LEFT, padx=10)
+        except Exception as e: pass
+
+    def add_person_to_sidebar(self, gid, crop_bgr):
+        if gid in self.sidebar_widgets: return 
+        try:
+            crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(crop_rgb).resize((180, 180), Image.Resampling.LANCZOS)
+            tk_img = ImageTk.PhotoImage(pil_img)
+
+            person_frame = tk.Frame(self.scrollable_frame, bg=self.ps_dark_bg, bd=1, relief=tk.RAISED)
+            person_frame.pack(fill=tk.X, padx=5, pady=5)
+            person_frame.image = tk_img 
+
+            lbl_img = tk.Label(person_frame, image=tk_img, bg=self.ps_dark_bg, cursor="crosshair")
+            lbl_img.pack(pady=5)
+            self.sidebar_images[gid] = lbl_img
+
+            lbl_info = tk.Label(person_frame, text=f"الهوية: {gid}\n[نقر] للتركيز", fg="#A8D0E6", bg=self.ps_dark_bg, font=("Segoe UI", 8))
+            lbl_info.pack()
+            self.sidebar_labels[gid] = lbl_info
+
+            lbl_img.bind("<Button-1>", lambda e, g=gid: self.set_focus(g))
+            lbl_img.bind("<Double-Button-1>", lambda e, g=gid: self.show_review_clip(g))
+            tk.Button(person_frame, text="حذف", bg=self.ps_btn, fg=self.ps_fg, bd=0, command=lambda g=gid: self.delete_person_record(g)).pack(pady=5, fill=tk.X)
+            self.sidebar_widgets[gid] = person_frame
+        except: pass
+
+    def update_sidebar_status(self, gid, status_text, color):
+        if gid in self.sidebar_labels and self.root.winfo_exists():
+            self.root.after(0, lambda: self.sidebar_labels[gid].config(text=f"الهوية: {gid}\n{status_text}", fg=color))
+
+    def delete_person_record(self, gid):
+        if gid in self.sidebar_widgets:
+            self.sidebar_widgets[gid].destroy()
+            del self.sidebar_widgets[gid]
+            if gid in self.sidebar_labels: del self.sidebar_labels[gid]
+            if gid in self.sidebar_images: del self.sidebar_images[gid]
+            
+        if gid in self.unique_people: self.unique_people.remove(gid)
+        self.reid_manager.identities.pop(gid, None)
+        self.track_history.pop(gid, None)
+        self.threat_scores.pop(gid, None)
+        if self.focused_gid == gid: self.focused_gid = None
+
+    def clear_all_records(self):
+        for gid in list(self.unique_people): self.delete_person_record(gid)
+        self.focused_gid = None
+        self.update_label_safe("تم مسح السجلات.", "#10b981")
+
+    def restart_system(self):
+        self.clear_all_records()
+        self.reid_manager = GlobalReIDManager()
+
+    def on_enter(self, event=None):
+        self.root.geometry(f"{self.screen_width}x65+0+0")
+
+    def on_leave(self, event=None):
+        self.root.after(100, self._check_leave)
+
+    def _check_leave(self):
+        if self.root.winfo_pointery() > 65: self.root.geometry(f"{self.screen_width}x65+0+-63")
+
+    def update_label_safe(self, text, color="#E0E0E0"):
+        if self.root.winfo_exists(): self.root.after(0, lambda: self.lbl_result.config(text=text, fg=color))
+            
+    def update_stats_ui(self, current_visible):
+        if self.root.winfo_exists():
+            self.root.after(0, lambda: self.lbl_stats.config(text=f"إجمالي: {len(self.unique_people)} | نشط: {current_visible}"))
+
+    def _on_learning_updated(self, data):
+        if self.root.winfo_exists():
+            self.root.after(0, lambda: self.lbl_learning.config(text=f"التعلم: الحساسية {data['threshold']:.1f}"))
+
+    def update_threat_label(self, reason):
+        if self.root.winfo_exists():
+            self.root.after(0, lambda: self.lbl_threat_type.config(text=f"التهديد: {reason}"))
+
+    def update_overlay_ui(self, tk_img):
+        if self.root.winfo_exists() and self.overlay_win.winfo_viewable():
+            self.overlay_label.config(image=tk_img)
+            self.overlay_label.image = tk_img 
+
+    def quit_app(self):
+        self.stop_monitoring()
+        self.root.quit()
+
+    def _on_high_risk_detected(self, data):
+        gid = data['gid']
+        reason = data.get('reason', 'اشتباه')
+        self.update_label_safe(f"تنبيه: {reason} ({gid})", "#facc15")
+        self.update_sidebar_status(gid, "⚠️ مراجعة", "#facc15")
+        self.update_threat_label(reason)
+
+    def start_monitoring(self):
+        self.is_running = True
+        self.btn_start.config(state=tk.DISABLED, bg=self.ps_dark_bg)
+        self.btn_stop.config(state=tk.NORMAL, bg=self.ps_btn)
+        self.overlay_win.deiconify() 
+        self.camera_thread = threading.Thread(target=self.process_screen)
+        self.camera_thread.daemon = True
+        self.camera_thread.start()
+
+    def stop_monitoring(self):
+        self.is_running = False
+        self.btn_start.config(state=tk.NORMAL, bg=self.ps_btn)
+        self.btn_stop.config(state=tk.DISABLED, bg=self.ps_dark_bg)
+        self.overlay_win.withdraw() 
+        self.update_label_safe("تم إيقاف المراقبة.")
+
+    def draw_text_with_bg(self, img, text, pos, font_scale, color, thickness):
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        text_size, _ = cv2.getTextSize(text, font, font_scale, thickness)
+        text_w, text_h = text_size
+        x, y = pos
+        # رسم خلفية داكنة شفافة للنص
+        sub_img = img[y-text_h-4:y+4, x-4:x+text_w+4]
+        if sub_img.shape[0] > 0 and sub_img.shape[1] > 0:
+            black_rect = np.zeros_like(sub_img)
+            img[y-text_h-4:y+4, x-4:x+text_w+4] = cv2.addWeighted(sub_img, 0.4, black_rect, 0.6, 0)
+        cv2.putText(img, text, pos, font, font_scale, color, thickness)
+
+    def process_screen(self):
+        last_event_fire = defaultdict(float)
+        process_w, process_h = 640, 480
+        scale_x = self.screen_width / float(process_w)
+        scale_y = self.screen_height / float(process_h)
+        
+        self.heatmap_engine = SpatialHeatmap(self.screen_width, self.screen_height)
+        
+        radar_w, radar_h = 240, 160
+        radar_x, radar_y = 30, self.screen_height - radar_h - 30
+        use_half = True if self.device_opt == 'cuda' else False
+        cap, sct = None, None
+
+        if self.video_source:
+            cap = cv2.VideoCapture(self.video_source)
+            ret, first_frame = cap.read()
+            blueprint_img_bgr = first_frame.copy() if ret else np.zeros((100, 100, 3), dtype=np.uint8)
+            if cap: cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        else:
+            sct = mss.MSS()
+            blueprint_img_bgr = cv2.cvtColor(np.array(sct.grab(sct.monitors[1])), cv2.COLOR_BGRA2BGR)
+            
+        blueprint_dark = cv2.convertScaleAbs(cv2.resize(blueprint_img_bgr, (radar_w, radar_h)), alpha=0.3, beta=0)
+        
+        # توحيد لون المنتجات ليصبح مريحاً للعين (Cyan / ذهبي خفيف)
+        ITEM_COLOR = (255, 191, 0) # BGR
+        
+        while self.is_running:
+            if self.video_source:
+                ret, frame = cap.read()
+                if not ret: break
+                time.sleep(0.01)
+            else:
+                frame = cv2.cvtColor(np.array(sct.grab(sct.monitors[1])), cv2.COLOR_BGRA2BGR)
+                
+            frame_resized = cv2.resize(frame, (process_w, process_h))
+            results = self.model.track(
+                frame_resized, classes=self.TARGET_CLASSES, conf=0.15, iou=0.50, # تقليل conf لاكتشاف المنتجات بشكل أفضل
+                persist=True, tracker="bytetrack.yaml", verbose=False, imgsz=process_w, half=use_half
+            )
+            
+            current_time = time.time()
+            overlay_frame = np.zeros((self.screen_height, self.screen_width, 3), dtype=np.uint8)
+
+            if self.show_radar:
+                overlay_frame[radar_y:radar_y+radar_h, radar_x:radar_x+radar_w] = blueprint_dark
+                cv2.rectangle(overlay_frame, (radar_x, radar_y), (radar_x+radar_w, radar_y+radar_h), (100, 100, 100), 1)
+
+            people_dict, items_dict = {}, {}
+            
+            if len(results[0].boxes) > 0:
+                boxes = results[0].boxes.xyxy.cpu().numpy()
+                classes = results[0].boxes.cls.int().cpu().tolist()
+                track_ids = results[0].boxes.id.int().cpu().tolist() if results[0].boxes.id is not None else [None]*len(boxes)
+                masks = results[0].masks.xy if results[0].masks is not None else [[] for _ in range(len(boxes))]
+
+                for box, tid, cls, mask_coords in zip(boxes, track_ids, classes, masks):
+                    tid = tid or hash(f"{cls}_{int(box[0])}") % 10000
+                    if cls == 0: people_dict[tid] = (box, mask_coords)
+                    else: items_dict[tid] = (box, cls, mask_coords)
+                        
+                people_crops = [frame_resized[int(b[1]):int(b[3]), int(b[0]):int(b[2])].copy() for b, _ in people_dict.values()]
+                features = list(self.thread_pool.map(self.reid_manager.extractor.extract_features, people_crops))
+
+                for (local_id, p_data), feat, crop in zip(people_dict.items(), features, people_crops):
+                    box, mask_coords = p_data
+                    gid = self.reid_manager.match_feature(local_id, feat, "MAIN")
+                    
+                    if gid not in self.unique_people:
+                        self.unique_people.add(gid)
+                        if crop.size > 0: self.root.after(0, self.add_person_to_sidebar, gid, crop)
+                    
+                    cx, cy = int((box[0]+box[2])/2), int((box[1]+box[3])/2)
+                    self.track_history[gid].append((cx, cy, current_time))
+                    self.heatmap_engine.add_point(cx * scale_x, box[3] * scale_y, 0.5)
+
+                    # تقييم السلوك (المنطق المحسن)
+                    threat_prob, behavior_label = self.deep_behavior.predict_intent(self.track_history[gid])
+                    is_focused = (self.focused_gid == gid)
+                    
+                    if threat_prob > 50 and current_time - last_event_fire[gid] > 10:
+                        self.event_bus.publish("EVENT_HIGH_RISK", {"gid": gid, "reason": behavior_label})
+                        last_event_fire[gid] = current_time
+
+                    color = (255, 0, 255) if is_focused else ((0, 0, 255) if threat_prob > 60 else (0, 255, 0))
+                    status = f"{gid} | {behavior_label}"
+
+                    # رسم مسار قصير ونظيف (آخر 10 إطارات فقط بدلاً من 60)
+                    if len(self.track_history[gid]) > 1:
+                        pts = list(self.track_history[gid])[-10:]
+                        for i in range(1, len(pts)):
+                            p1 = (int(pts[i-1][0]*scale_x), int(pts[i-1][1]*scale_y))
+                            p2 = (int(pts[i][0]*scale_x), int(pts[i][1]*scale_y))
+                            cv2.line(overlay_frame, p1, p2, color, 2)
+                        
+                    head_pt = (int(cx*scale_x), int(cy*scale_y))
+                    cv2.circle(overlay_frame, head_pt, 4, color, -1)
+
+                    # التسمية مع خلفية واضحة
+                    text_x, text_y = int(box[0]*scale_x), max(20, int(box[1]*scale_y)-10)
+                    self.draw_text_with_bg(overlay_frame, status, (text_x, text_y), 0.6, color, 1 if not is_focused else 2)
+                    
+                    # صندوق الشخص
+                    ox1, oy1, ox2, oy2 = int(box[0]*scale_x), int(box[1]*scale_y), int(box[2]*scale_x), int(box[3]*scale_y)
+                    cv2.rectangle(overlay_frame, (ox1, oy1), (ox2, oy2), color, 1)
+
+                    if self.show_radar:
+                        rx, ry = radar_x + int((cx/process_w)*radar_w), radar_y + int((box[3]/process_h)*radar_h)
+                        cv2.circle(overlay_frame, (rx, ry), 3, color, -1)
+
+                # رسم المنتجات بلون موحد مريح للعين
+                for item_id, item_data in items_dict.items():
+                    box, cls, _ = item_data
+                    ix1, iy1, ix2, iy2 = map(lambda v, s: int(v*s), box, [scale_x, scale_y, scale_x, scale_y])
+                    cv2.rectangle(overlay_frame, (ix1, iy1), (ix2, iy2), ITEM_COLOR, 1)
+                    
+                    if self.show_radar:
+                        rx = radar_x + int(((box[0]+box[2])/2 / process_w) * radar_w)
+                        ry = radar_y + int((box[3] / process_h) * radar_h)
+                        cv2.circle(overlay_frame, (rx, ry), 2, ITEM_COLOR, -1)
+
+                theft_suspects_local = self.theft_engine.process_frame(people_dict, items_dict, current_time)
+                for local_suspect_id, item_cls in theft_suspects_local:
+                    suspect_gid = self.reid_manager.local_to_global.get(("MAIN", local_suspect_id))
+                    if suspect_gid and current_time - last_event_fire[suspect_gid] > 15:
+                        last_event_fire[suspect_gid] = current_time
+                        self.event_bus.publish("EVENT_HIGH_RISK", {"gid": suspect_gid, "reason": "سرقة/أخذ منتج 🛒"})
+                        self.draw_text_with_bg(overlay_frame, "THEFT DETECTED", (50, 80), 1.0, (0,0,255), 2)
+
+            if self.show_heatmap:
+                heat_bgr, heat_alpha = self.heatmap_engine.get_overlay()
+                mask = heat_alpha > 0
+                overlay_frame[mask] = cv2.addWeighted(overlay_frame[mask], 0.4, heat_bgr[mask], 0.6, 0)
+
+            self.update_stats_ui(len(people_dict))
+            self.video_buffer.append(frame_resized.copy()) 
+            self.root.after(0, self.update_overlay_ui, ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(overlay_frame, cv2.COLOR_BGR2RGB))))
+
+        if cap: cap.release()
+        if sct: sct.close()
+
+def main():
+    root = tk.Tk()
+    app = UltimateSecurityGUI(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
